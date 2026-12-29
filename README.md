@@ -66,8 +66,9 @@ What this does not protect against:
 
 ## On a GPU
 
-`gpu_colab.ipynb` builds the CUDA version on Google Colab, runs all the tests, measures the
-times below and classifies 300 encrypted images. To do it on your own machine with an NVIDIA GPU
+[`gpu_colab.ipynb`](https://colab.research.google.com/github/jobboard048/mini-ckks/blob/main/gpu_colab.ipynb)
+builds the CUDA version on Google Colab, runs all the tests, measures the times below and
+classifies 300 encrypted images. To do it on your own machine with an NVIDIA GPU
 (CMake 3.24 or later is needed; only CUDA 13.0 has been tested):
 
 ```sh
