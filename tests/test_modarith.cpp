@@ -70,5 +70,18 @@ int main() {
     std::sort(primes.begin(), primes.end());
     CHECK(std::adjacent_find(primes.begin(), primes.end()) == primes.end());
   }
+  // Delayed reductions must not overflow, even with the largest values.
+  {
+    const Modulus largest(top);
+    SumOfProducts sum;
+    CHECK(sum.value(largest) == 0);
+    u64 expected = 0;
+    for (int i = 0; i < 100; ++i) {
+      sum.add(top - 1, top - 1, largest);
+      expected = largest.add(expected, largest.mul(top - 1, top - 1));
+      CHECK(sum.value(largest) == expected);
+    }
+  }
+
   return report("modarith");
 }

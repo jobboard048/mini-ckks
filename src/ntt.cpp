@@ -22,53 +22,32 @@ NttTables::NttTables(int log_n, const Modulus& q, u64 psi) : log_n_(log_n), q_(q
   inv_n_ = ShoupConstant(q.inv(n), q);
 }
 
-// Cooley-Tukey butterflies with Harvey's lazy reduction: values stay in
-// [0, 4q) between stages and are fully reduced once at the end.
+// Values are fully reduced only once, at the end.
 void NttTables::forward(u64* a) const {
   const std::size_t n = std::size_t{1} << log_n_;
   const u64 q = q_.value();
-  const u64 two_q = 2 * q;
 
   for (std::size_t m = 1, t = n / 2; m < n; m *= 2, t /= 2) {
     for (std::size_t i = 0; i < m; ++i) {
       const ShoupConstant w = roots_[m + i];
       u64* x = a + 2 * i * t;
       u64* y = x + t;
-      for (std::size_t j = 0; j < t; ++j) {
-        u64 u = x[j];
-        if (u >= two_q) u -= two_q;
-        const u64 v = w.mul_lazy(y[j], q);
-        x[j] = u + v;
-        y[j] = u + two_q - v;
-      }
+      for (std::size_t j = 0; j < t; ++j) forward_butterfly(x[j], y[j], w, q);
     }
   }
-  for (std::size_t j = 0; j < n; ++j) {
-    u64 v = a[j];
-    if (v >= two_q) v -= two_q;
-    if (v >= q) v -= q;
-    a[j] = v;
-  }
+  for (std::size_t j = 0; j < n; ++j) a[j] = reduce_4q(a[j], q);
 }
 
-// Gentleman-Sande butterflies: values stay in [0, 2q) between stages.
 void NttTables::inverse(u64* a) const {
   const std::size_t n = std::size_t{1} << log_n_;
   const u64 q = q_.value();
-  const u64 two_q = 2 * q;
 
   for (std::size_t m = n / 2, t = 1; m >= 1; m /= 2, t *= 2) {
     for (std::size_t i = 0; i < m; ++i) {
       const ShoupConstant w = inv_roots_[m + i];
       u64* x = a + 2 * i * t;
       u64* y = x + t;
-      for (std::size_t j = 0; j < t; ++j) {
-        const u64 u = x[j];
-        const u64 v = y[j];
-        const u64 s = u + v;
-        x[j] = s >= two_q ? s - two_q : s;
-        y[j] = w.mul_lazy(u + two_q - v, q);
-      }
+      for (std::size_t j = 0; j < t; ++j) inverse_butterfly(x[j], y[j], w, q);
     }
   }
   for (std::size_t j = 0; j < n; ++j) a[j] = inv_n_.mul(a[j], q);

@@ -6,6 +6,13 @@
 #include <stdexcept>
 #include <vector>
 
+// Marks functions that GPU code calls too. Other compilers than nvcc ignore it.
+#ifdef __CUDACC__
+#define CKKS_HD __host__ __device__
+#else
+#define CKKS_HD
+#endif
+
 namespace ckks {
 
 using u64 = std::uint64_t;
@@ -28,20 +35,20 @@ class Modulus {
     ratio_hi_ = static_cast<u64>(ratio >> 64);
   }
 
-  u64 value() const { return q_; }
+  CKKS_HD u64 value() const { return q_; }
 
   // add, sub and neg expect inputs already in [0, q).
-  u64 add(u64 a, u64 b) const {
+  CKKS_HD u64 add(u64 a, u64 b) const {
     const u64 s = a + b;
     return s >= q_ ? s - q_ : s;
   }
-  u64 sub(u64 a, u64 b) const { return a >= b ? a - b : a + q_ - b; }
-  u64 neg(u64 a) const { return a == 0 ? 0 : q_ - a; }
+  CKKS_HD u64 sub(u64 a, u64 b) const { return a >= b ? a - b : a + q_ - b; }
+  CKKS_HD u64 neg(u64 a) const { return a == 0 ? 0 : q_ - a; }
 
   // Barrett reduction of any 128-bit value.
   // The estimated quotient is floor(x/q) or one less, so a single conditional
   // subtraction is enough.
-  u64 reduce(u128 x) const {
+  CKKS_HD u64 reduce(u128 x) const {
     const u64 x0 = static_cast<u64>(x);
     const u64 x1 = static_cast<u64>(x >> 64);
     const u128 lo_hi = u128{x0} * ratio_hi_;
@@ -55,7 +62,7 @@ class Modulus {
     return r >= q_ ? r - q_ : r;
   }
 
-  u64 mul(u64 a, u64 b) const { return reduce(u128{a} * b); }
+  CKKS_HD u64 mul(u64 a, u64 b) const { return reduce(u128{a} * b); }
 
   u64 pow(u64 base, u64 exp) const {
     u64 result = 1;
@@ -98,14 +105,32 @@ struct ShoupConstant {
       : w(value), w_shoup(static_cast<u64>((u128{value} << 64) / q.value())) {}
 
   // Returns x*w mod q in [0, 2q), for any 64-bit x.
-  u64 mul_lazy(u64 x, u64 q) const {
+  CKKS_HD u64 mul_lazy(u64 x, u64 q) const {
     const u64 quotient = static_cast<u64>((u128{x} * w_shoup) >> 64);
     return x * w - quotient * q;
   }
-  u64 mul(u64 x, u64 q) const {
+  CKKS_HD u64 mul(u64 x, u64 q) const {
     const u64 r = mul_lazy(x, q);
     return r >= q ? r - q : r;
   }
+};
+
+// A sum of products modulo q. Reducing is the expensive part, so it is delayed:
+// products are below 2^124, so 15 of them and a remainder fit in 128 bits.
+class SumOfProducts {
+ public:
+  CKKS_HD void add(u64 a, u64 b, const Modulus& q) {
+    sum_ += u128{a} * b;
+    if (++pending_ == 15) {
+      sum_ = q.reduce(sum_);
+      pending_ = 0;
+    }
+  }
+  CKKS_HD u64 value(const Modulus& q) const { return q.reduce(sum_); }
+
+ private:
+  u128 sum_ = 0;
+  int pending_ = 0;
 };
 
 // Deterministic for every 64-bit input.
