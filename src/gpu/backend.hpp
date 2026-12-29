@@ -45,7 +45,7 @@ inline std::string start_device() {
   // Keep freed memory for the next allocation instead of returning it.
   cudaMemPool_t pool;
   check(cudaDeviceGetDefaultMemPool(&pool, device), "get the memory pool");
-  cuuint64_t threshold = UINT64_MAX;
+  std::uint64_t threshold = UINT64_MAX;
   check(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold),
         "configure the memory pool");
   cudaDeviceProp properties;

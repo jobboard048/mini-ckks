@@ -19,7 +19,7 @@ fi
 
 if command -v ninja >/dev/null; then export CMAKE_GENERATOR=Ninja; fi
 cmake -S "$root" -B $bin -DCKKS_CUDA=$cuda >/dev/null
-cmake --build $bin --target client server -j 4 | tail -1
+cmake --build $bin --target client server -j 4 >$bin/build.log 2>&1 || { cat $bin/build.log; exit 1; }
 $python "$root/training/download_mnist.py" "$data"
 [ -f "$model" ] || $python "$root/training/train.py" "$data" "$model"
 
