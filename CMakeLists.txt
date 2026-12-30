@@ -11,6 +11,8 @@ endif()
 option(CKKS_SANITIZE "Build with address and undefined behaviour sanitizers" OFF)
 option(CKKS_CUDA "Compile src/gpu for NVIDIA GPUs. Otherwise the CPU emulates one, for testing" OFF)
 
+option(CKKS_PROFILE "Measure the time of each GPU kernel, for bench_profile" OFF)
+
 add_library(ckks
   src/modarith.cpp src/ntt.cpp src/context.cpp src/poly.cpp
   src/encoder.cpp src/sampling.cpp src/scheme.cpp src/keyswitch.cpp
@@ -37,6 +39,9 @@ else()
 endif()
 add_library(ckks_gpu src/gpu/engine.cu)
 target_link_libraries(ckks_gpu PUBLIC ckks)
+if(CKKS_PROFILE)
+  target_compile_definitions(ckks_gpu PRIVATE CKKS_PROFILE)
+endif()
 
 foreach(name demo network)
   add_executable(${name} examples/${name}.cpp)
@@ -45,6 +50,12 @@ endforeach()
 
 add_executable(gpu_network examples/gpu_network.cpp)
 target_link_libraries(gpu_network PRIVATE ckks_gpu)
+
+# bench/CMakeLists.txt builds the same benchmark for OpenFHE and FIDESlib.
+foreach(name mini_ckks profile)
+  add_executable(bench_${name} bench/${name}.cpp)
+  target_link_libraries(bench_${name} PRIVATE ckks_gpu)
+endforeach()
 
 find_package(Threads REQUIRED)
 foreach(name client server)

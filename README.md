@@ -75,35 +75,99 @@ classifies 300 encrypted images. To do it on your own machine with an NVIDIA GPU
 cmake -S . -B build -DCKKS_CUDA=ON && cmake --build build -j && ctest --test-dir build
 ```
 
-Measured on Colab with a Tesla T4, against one thread of its 2.0 GHz Intel Xeon:
-
-| | CPU, one thread | GPU | Ratio |
-|---|---|---|---|
-| 64 NTTs | 36.0 ms | 0.51 ms | 70 |
-| Rotation | 17.9 ms | 0.41 ms | 43 |
-| Linear layer 784 -> 64 | 290 ms | 3.93 ms | 74 |
-| Activation x^2 | 12.9 ms | 0.21 ms | 63 |
-| Linear layer 64 -> 10 | 46.5 ms | 0.85 ms | 55 |
-| Whole network, with transfers | 351 ms | 5.29 ms | 66 |
-
-The server answers 300 encrypted images in 1.9 s, reading and writing files included. All 300
-predictions are the same as in plaintext. The CPU code is simple and not vectorized, so these
-ratios say more about this project than about GPUs and CPUs in general.
+On a Tesla T4, the network takes 3.1 ms per image, transfers included. One thread of the same
+machine's 2.0 GHz Intel Xeon takes 349 ms, 113 times longer. The server answers 300 encrypted images
+in 1.3 s, reading and writing files included, and all 300 predictions are the same as in plaintext.
+The CPU code is not vectorized, so this ratio says more about this project than about GPUs and
+CPUs in general.
 
 How the port works:
 
 - **The results are identical to the CPU version, bit for bit.** Both share the same modular
   arithmetic and the same butterflies, in `modarith.hpp` and `ntt.hpp`.
-- **The NTT takes two passes over the data instead of 14.** Each block of 256 threads copies 512
+- **The NTT takes two passes over the data instead of 14.** Each block of 64 threads copies 512
   values that only interact with each other into its fast shared memory, and does 5 or 9 stages
-  there. The comment on `NttPass` in `kernels.hpp` explains the indexing.
-- **Every other kernel computes one residue per thread**, for all the primes, digits and parts of
-  a ciphertext at once, because launching many small kernels would waste the GPU.
+  there. Each thread takes 8 values at a time into registers, so threads only wait for each other
+  every 3 stages. The comment on `NttPass` in `kernels.hpp` explains the indexing.
+- **The work around an NTT is done inside it**, when it reads its input and writes its output:
+  splitting into digits, multiplying by the keys, dividing by a prime, permuting. A rotation is 8
+  kernels, all of them NTTs.
+- **Rotations are done together** when possible: up to 8 by each kernel. The first layer takes 54
+  kernels.
 - **Sums of products are reduced once at the end**, since 15 products fit in 128 bits.
 - **Keys and weights stay in GPU memory.** Per image, only 1 MB goes in and 0.26 MB comes out.
 
+The first version of the port had one kernel for each of these steps: 16 for a rotation, 267 for
+the first layer. `bench_profile`, built with `-DCKKS_PROFILE=ON`, showed that NTTs took more than
+half of the time, and that copies and conversions between primes took another 15%. On the same T4:
+
+| | First version | Now | Speedup |
+|---|---:|---:|---:|
+| Rotation | 0.238 ms | 0.164 ms | 1.5 |
+| 7 rotations of one ciphertext | 1.01 ms | 0.519 ms | 1.9 |
+| Linear layer 784 -> 64 | 3.98 ms | 2.25 ms | 1.8 |
+| Activation x^2 | 0.301 ms | 0.223 ms | 1.3 |
+| Linear layer 64 -> 10 | 0.853 ms | 0.508 ms | 1.7 |
+| Whole network | 5.04 ms | 2.92 ms | 1.7 |
+
 Without CUDA, the same kernels run on the CPU, one thread after the other in a scrambled order.
 This is slower than the normal CPU version, but it tests them on a machine without a GPU.
+
+## Compared with OpenFHE and FIDESlib
+
+[OpenFHE](https://github.com/openfheorg/openfhe-development) 1.6.1 is a widely used CPU library.
+[FIDESlib](https://github.com/CAPS-UMU/FIDESlib) 2.2.0 is its GPU counterpart for CKKS. All three
+split the matrix products into the same baby steps and giant steps, and run on the same machine:
+Colab with a Tesla T4, and one thread of its 2.0 GHz Xeon.
+
+With the parameters that the MNIST network needs, N = 2^14 and 4 primes, and the same keys
+everywhere (one digit per prime, one special prime):
+
+| | OpenFHE, CPU | mini-ckks, CPU | FIDESlib, T4 | mini-ckks, T4 |
+|---|---:|---:|---:|---:|
+| Rotation | 14.6 ms | 17.3 ms | 0.289 ms | 0.165 ms |
+| 7 rotations of one ciphertext | 59.2 ms | 75.6 ms | 1.05 ms | 0.520 ms |
+| Activation x^2 | 17.4 ms | 20.5 ms | 0.371 ms | 0.223 ms |
+| Linear layer 784 -> 64 | 256 ms | 297 ms | 4.60 ms | 2.24 ms |
+| Linear layer 64 -> 10 | 43.2 ms | 50.7 ms | 1.32 ms | 0.503 ms |
+| Whole network | 316 ms | 367 ms | 6.33 ms | 2.92 ms |
+| Whole network, best number of digits | 272 ms | 367 ms | 5.73 ms | 2.92 ms |
+
+With larger parameters, N = 2^15 and 12 primes, on the T4:
+
+| | FIDESlib, 3 digits | mini-ckks, 12 digits |
+|---|---:|---:|
+| Rotation | 1.19 ms | 1.88 ms |
+| 7 rotations of one ciphertext | 4.46 ms | 6.76 ms |
+| Activation x^2 | 1.53 ms | 2.18 ms |
+| Linear layer 784 -> 64 | 21.2 ms | 28.1 ms |
+| Linear layer 64 -> 10 | 8.97 ms | 9.49 ms |
+| Whole network | 32.0 ms | 40.5 ms |
+
+What to make of it:
+
+- **On the CPU, OpenFHE is faster.** mini-ckks takes 16% longer with the same keys.
+- **On the GPU, mini-ckks is about twice as fast as FIDESlib on this small problem.** It is the
+  problem that mini-ckks was tuned for.
+- **FIDESlib is faster with larger parameters.** It can put several primes in one digit, so key
+  switching needs fewer NTTs. mini-ckks cannot.
+- Both libraries do far more than this project, bootstrapping to begin with.
+
+How it was measured:
+
+- Each time is the median of three rounds, and each round is the median of 5 to 500 runs after a
+  warm-up. GPU times include waiting for the result, but no transfers.
+- Every program decrypts the output of the network and checks it.
+- For FIDESlib's layers and network, the tables show its own matrix product function. It was faster
+  than the same steps written with its basic operations.
+- "Best number of digits" is the fastest of 1, 2 and 4 digits: 1 for both libraries. For OpenFHE,
+  1 and 2 digits were measured in a separate session.
+- The libraries were compiled with their default options, so OpenFHE does not use AVX-512.
+- Colab's machines are shared. Between two sessions, GPU times changed by up to 8% in the first
+  table and 20% in the second.
+
+To reproduce this, run
+[`benchmarks_colab.ipynb`](https://colab.research.google.com/github/jobboard048/mini-ckks/blob/main/benchmarks_colab.ipynb).
 
 ## Code, from the bottom up
 
@@ -122,7 +186,8 @@ This is slower than the normal CPU version, but it tests them on a machine witho
 | `gpu` | The server's operations on a GPU. In `src/gpu/`: `kernels.hpp` has what each thread computes, `engine.cu` the order of the kernels, `backend.hpp` memory and launches |
 
 `examples/demo.cpp` is the shortest complete use of the library. `examples/network.cpp` runs
-a 784 -> 64 -> x^2 -> 10 neural network with random weights on an encrypted vector.
+a 784 -> 64 -> x^2 -> 10 neural network with random weights on an encrypted vector. `bench/` has
+the benchmarks.
 
 ## Default parameters
 
@@ -179,7 +244,7 @@ Times on one thread of an Intel i5-8350U, from `examples/network.cpp` running al
   multiply + rescale, relinearize and rotate must produce identical residues.
 - Hoisted rotations must equal separate ones bit for bit. Matrix products of 15 shapes and
   the whole network are compared with plaintext results, on every slot.
-- Every GPU operation must give the same residues as the CPU version: 12 NTT sizes, every level,
+- Every GPU operation must give the same residues as the CPU version: 8 NTT sizes, every level,
   8 matrix shapes. This passed on a Tesla T4, several times in a row to look for races.
 - Loading is tested on files that are cut short, have flipped bits, or are forged with a
   correct checksum.
@@ -189,8 +254,10 @@ Times on one thread of an Intel i5-8350U, from `examples/network.cpp` running al
 - There is no bootstrapping: three multiplications in a row is the limit.
 - The CPU version is single-threaded, with no vectorization or performance work. The server only
   uses several threads to process several images.
-- The GPU version handles one image at a time and has not been tuned yet. It covers what the
-  server needs: key generation, encryption and general polynomial activations stay on the CPU.
+- The GPU version handles one image at a time. It covers what the server needs: key generation,
+  encryption and general polynomial activations stay on the CPU.
+- Key switching always uses one digit per prime. Its cost grows with the square of the number of
+  primes, so it gets slow for deep circuits.
 
 ## Milestones
 
@@ -199,4 +266,4 @@ Times on one thread of an Intel i5-8350U, from `examples/network.cpp` running al
 3. **Homomorphic operators: matrix-vector product, polynomial activation (done)**
 4. **Encrypted MNIST pipeline with separate client and server (done)**
 5. **CUDA port (done)**
-6. Benchmarks against OpenFHE and FIDESlib
+6. **Benchmarks against OpenFHE and FIDESlib (done)**

@@ -95,8 +95,9 @@ class Modulus {
 };
 
 // Multiplication by a constant w known in advance (Shoup's trick): one high
-// product and two low products, with no 128-bit reduction.
-struct ShoupConstant {
+// product and two low products, with no 128-bit reduction. The alignment lets a
+// GPU read both words at once.
+struct alignas(16) ShoupConstant {
   u64 w = 0;
   u64 w_shoup = 0;  // floor(w * 2^64 / q)
 

@@ -141,19 +141,17 @@ Context small_context(int log_n, std::vector<int> prime_bits, int special_bits) 
 
 void test_all_sizes(std::mt19937_64& rng) {
   // The NTT is split differently for each size.
-  for (int log_n : {2, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17}) {
+  for (int log_n = 10; log_n <= 17; ++log_n) {
     const Context ctx = small_context(log_n, {61, 40}, 61);
     test_ntt(ctx, gpu::Engine(ctx), rng);
   }
+  CHECK_THROWS(gpu::Engine(small_context(9, {61, 40}, 61)));
 }
 
 void test_all_schemes(std::mt19937_64& rng) {
-  for (const Context& ctx : {small_context(6, {50, 40}, 55), small_context(11, {61, 40, 61}, 61),
+  for (const Context& ctx : {small_context(10, {50, 40}, 55), small_context(11, {61, 40, 61}, 61),
                              small_context(10, std::vector<int>(15, 45), 50), Context(Params{})})
     test_scheme(ctx, gpu::Engine(ctx), rng);
-
-  const Context ctx = small_context(9, std::vector<int>(16, 45), 50);
-  CHECK_THROWS(gpu::Engine(ctx));  // more digits than the kernels support
 }
 
 void test_all_shapes(std::mt19937_64& rng) {
@@ -188,7 +186,7 @@ int main(int argc, char** argv) {
     std::cerr << "usage: test_gpu [ntt | scheme | linear | mnist]\n";
     return 2;
   }
-  std::cout << "device: " << gpu::Engine(small_context(5, {40}, 40)).device() << "\n";
+  std::cout << "device: " << gpu::Engine(small_context(10, {40}, 40)).device() << "\n";
   for (const auto& [name, test] : parts) {
     std::mt19937_64 rng(5);
     if (argc == 1 || name == argv[1]) test(rng);

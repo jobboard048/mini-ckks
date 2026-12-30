@@ -19,15 +19,23 @@ std::vector<double> random_vector(std::size_t n, std::mt19937_64& rng) {
   return v;
 }
 
-// The shortest of up to 50 runs, in milliseconds. Stops after about a second.
+// The shortest of 5 to 50 runs, in milliseconds. The first 0.3 seconds are not
+// counted, because the GPU needs a moment to reach its full speed.
 template <class F>
 double best_time(F f) {
   using Clock = std::chrono::steady_clock;
+  const auto elapsed = [](Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  };
+  const auto begin = Clock::now();
+  do f();
+  while (elapsed(begin) < 300);
+
   double best = INFINITY, total = 0;
-  for (int i = 0; i < 50 && total < 1000; ++i) {
+  for (int i = 0; i < 5 || (i < 50 && total < 1000); ++i) {
     const auto start = Clock::now();
     f();
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    const double ms = elapsed(start);
     best = std::min(best, ms);
     total += ms;
   }

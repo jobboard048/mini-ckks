@@ -41,6 +41,20 @@ std::vector<std::complex<double>> pack_input(const Context& ctx, const MatrixPla
   return v;
 }
 
+std::vector<std::complex<double>> matrix_diagonal(const Context& ctx, const MatrixPlan& plan,
+                                                  const Matrix& weights, std::size_t giant,
+                                                  std::size_t baby) {
+  std::vector<std::complex<double>> diagonal(ctx.slots());
+  for (std::size_t i = 0; i < ctx.slots(); ++i) {
+    // The rotation by `giant` comes after the product, so the diagonal is
+    // stored rotated the other way by the same amount.
+    const std::size_t row = (i + ctx.slots() - giant) % plan.output_period;
+    const std::size_t col = (i + baby) % plan.input_period;
+    if (row < weights.rows && col < weights.cols) diagonal[i] = weights.at(row, col);
+  }
+  return diagonal;
+}
+
 LinearLayer encode_linear(const Context& ctx, const Encoder& encoder, const Matrix& weights,
                           const std::vector<double>& bias, std::size_t limbs) {
   if (weights.values.size() != weights.rows * weights.cols)
@@ -56,20 +70,10 @@ LinearLayer encode_linear(const Context& ctx, const Encoder& encoder, const Matr
   // the weights cancels it out.
   const double scale = static_cast<double>(ctx.modulus(limbs - 1).value());
 
-  std::vector<std::complex<double>> diagonal(ctx.slots());
-  for (std::size_t g = 0; g < plan.giant_steps; ++g) {
-    // This group is rotated left by `giant` after the product, so its
-    // diagonals are stored rotated right by the same amount.
-    const std::size_t giant = g * plan.baby_steps;
-    for (std::size_t b = 0; b < plan.baby_steps; ++b) {
-      for (std::size_t i = 0; i < ctx.slots(); ++i) {
-        const std::size_t row = (i + ctx.slots() - giant) % plan.output_period;
-        const std::size_t col = (i + b) % plan.input_period;
-        diagonal[i] = row < weights.rows && col < weights.cols ? weights.at(row, col) : 0.0;
-      }
-      layer.diagonals.push_back(encoder.encode(diagonal, scale, limbs));
-    }
-  }
+  for (std::size_t g = 0; g < plan.giant_steps; ++g)
+    for (std::size_t b = 0; b < plan.baby_steps; ++b)
+      layer.diagonals.push_back(encoder.encode(
+          matrix_diagonal(ctx, plan, weights, g * plan.baby_steps, b), scale, limbs));
   return layer;
 }
 

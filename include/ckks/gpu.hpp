@@ -45,10 +45,18 @@ struct LinearLayer {
   double encoded_bias_scale = 0;
 };
 
+// How long the GPU spent in one kind of kernel.
+struct KernelTime {
+  std::string name;
+  int launches = 0;
+  double milliseconds = 0;
+};
+
 // Holds the tables of a context in GPU memory. Use it from one thread at a time.
 class Engine {
  public:
-  // The context must outlive the engine. Throws if there is no usable GPU.
+  // The context must outlive the engine, and have N >= 1024. Throws if there is
+  // no usable GPU.
   explicit Engine(const Context& ctx);
   ~Engine();
 
@@ -56,6 +64,9 @@ class Engine {
   std::string device() const;
   // Waits for all the queued work, to measure time.
   void wait() const;
+  // The time spent in each kernel since the last call, by all engines. Empty
+  // unless compiled with CKKS_PROFILE, because measuring slows everything down.
+  std::vector<KernelTime> profile() const;
 
   Ciphertext upload(const ckks::Ciphertext& ct) const;
   SwitchKey upload(const KeySwitchKey& key) const;

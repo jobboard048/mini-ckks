@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -15,7 +16,7 @@ struct Engine::Impl {
   Tables t;
 
   explicit Impl(const Context& context) : ctx(context), encoder(context), device(start_device()) {
-    if (ctx.max_limbs() > kMaxDigits) throw std::invalid_argument("gpu::Engine: too many primes");
+    if (ctx.log_n() < kMinLogN) throw std::invalid_argument("gpu::Engine: N is too small");
     const std::size_t primes = ctx.total_limbs(), n = ctx.n();
 
     std::vector<Modulus> moduli;
@@ -49,124 +50,82 @@ struct Engine::Impl {
 
   Memory arrays(std::size_t count) const { return allocate<u64>(count * ctx.n()); }
 
-  // `parts` polynomials of `limbs` limbs each, limb i being modulo prime i.
-  static Batch polynomials(u64* data, std::size_t parts, std::size_t limbs) {
-    Batch batch;
-    batch.data = data;
-    batch.repeats = static_cast<u32>(parts);
-    batch.stride = static_cast<u32>(limbs);
-    for (std::size_t i = 0; i < limbs; ++i) batch.add(i, i);
-    return batch;
-  }
-
   // One body(item) per residue of `count` arrays.
   template <class Body>
   void run(std::size_t count, const Body& body) const {
     run_items(count * ctx.n(), body);
   }
 
-  // In place, on every array of the batch.
-  void ntt(bool forward, const Batch& batch) const {
-    const int inner = std::min(t.log_n, 9), outer = t.log_n - inner;
-    if (forward) {
-      if (outer > 0) ntt_pass<true>(batch, 0, outer, inner, /*last=*/false);
-      ntt_pass<true>(batch, outer, inner, inner, /*last=*/true);
-    } else {
-      ntt_pass<false>(batch, outer, inner, inner, /*last=*/outer == 0);
-      if (outer > 0) ntt_pass<false>(batch, 0, outer, inner, /*last=*/true);
-    }
-  }
-  template <bool kForward>
-  void ntt_pass(const Batch& batch, int first, int stages, int block_log, bool last) const {
-    const NttPass<kForward> pass{t, batch, first, stages, block_log, last};
-    run_blocks(batch.count() << (t.log_n - block_log), u32{1} << (block_log - 1),
-               std::size_t{1} << block_log, pass);
+  // Runs the two passes of an NTT on `arrays` arrays. See NttPass.
+  template <bool kForward, class Job>
+  void ntt(std::size_t arrays, const Job& job) const {
+    const u32 blocks = static_cast<u32>(arrays << (t.log_n - kBlockLog));
+    const std::size_t values = std::size_t{1} << kBlockLog;
+    run_blocks(blocks, kNttThreads, values, NttPass<kForward, true, Job>{t, job});
+    run_blocks(blocks, kNttThreads, values, NttPass<kForward, false, Job>{t, job});
   }
 
-  // Divides `parts` values by the prime of their last limb, which is prime
-  // number `dropped`, and removes that limb. See divide_by_prime() in poly.cpp.
-  Memory divide_by_last(u64* x, std::size_t parts, std::size_t limbs_before,
-                        std::size_t dropped) const {
-    const std::size_t limbs = limbs_before - 1;
-    const Memory last = arrays(parts), r = arrays(parts * limbs), out = arrays(parts * limbs);
+  // Divides `parts` values of limbs + 1 limbs by the prime of their last limb,
+  // which is prime number `dropped`. See SubtractAndDivide.
+  template <class Source, class Sink>
+  void divide(std::size_t parts, u32 limbs, std::size_t dropped, const Source& source,
+              const Sink& sink) const {
+    const u32 prime = static_cast<u32>(dropped);
+    const Memory last = arrays(parts), work = arrays(parts * limbs);
+    ntt<false>(parts, LastLimb<Source>{t, source, last.get(), limbs, prime});
+    ntt<true>(parts * limbs, SubtractAndDivide<Source, Sink>{t, source, sink, last.get(),
+                                                             work.get(), limbs, prime});
+  }
 
-    Batch last_of_x, last_copy;
-    last_of_x.data = x;
-    last_copy.data = last.get();
-    last_of_x.repeats = last_copy.repeats = static_cast<u32>(parts);
-    last_of_x.stride = static_cast<u32>(limbs_before);
-    last_copy.stride = 1;
-    last_of_x.add(limbs, dropped);
-    last_copy.add(0, dropped);
-    run(parts, CopyArrays{t, last_of_x, last_copy});
-    ntt(false, last_copy);
-
-    // Every limb of r is computed from the same array.
-    Batch source = last_copy;
-    for (std::size_t i = 1; i < limbs; ++i) source.add(0, dropped);
-    const Batch remainder = polynomials(r.get(), parts, limbs);
-    run(parts * limbs, ConvertCentered{t, source, remainder});
-    ntt(true, remainder);
-
-    run(parts * limbs, SubtractAndDivide{t, x, r.get(), out.get(), static_cast<u32>(limbs),
-                                         static_cast<u32>(dropped)});
+  // Divides the sum of `count` ciphertexts by its last prime.
+  Memory rescale(const Ciphertexts& terms, u32 count, std::size_t parts, u32 limbs) const {
+    const Memory out = arrays(parts * (limbs - 1));
+    divide(parts, limbs - 1, limbs - 1, Sum{t, terms, count, limbs},
+           WriteLimbs{t, out.get(), limbs - 1});
     return out;
   }
 
-  // The digits of one polynomial, as in ckks::decompose(): [digit][limbs + 1][N].
-  Memory decompose(u64* c, std::size_t limbs) const {
-    const std::size_t special = ctx.max_limbs();
-    const Memory coefficients = arrays(limbs), digits = arrays(limbs * (limbs + 1));
-    const Batch c_batch = polynomials(c, 1, limbs);
-    const Batch coefficient_batch = polynomials(coefficients.get(), 1, limbs);
-    run(limbs, CopyArrays{t, c_batch, coefficient_batch});
-    ntt(false, coefficient_batch);
-
-    Batch source, converted, unchanged;
-    source.data = coefficients.get();
-    converted.data = unchanged.data = digits.get();
-    for (std::size_t j = 0; j < limbs; ++j)
-      for (std::size_t i = 0; i <= limbs; ++i) {
-        const std::size_t slot = j * (limbs + 1) + i;
-        if (i == j) {  // modulo q_j itself, the digit is the limb of c
-          unchanged.add(slot, i);
-        } else {
-          source.add(j, j);
-          converted.add(slot, i < limbs ? i : special);
-        }
-      }
-    run(converted.count(), ConvertCentered{t, source, converted});
-    ntt(true, converted);
-    run(limbs, CopyArrays{t, c_batch, unchanged});
+  // The digits of `count` polynomials that are `stride` arrays apart, stored as
+  // [polynomial][digit][limbs + 1][N].
+  Memory decompose(const u64* c, std::size_t count, u32 stride, u32 limbs) const {
+    const Memory coefficients = arrays(count * limbs);
+    const Memory digits = arrays(count * limbs * (limbs + 1));
+    ntt<false>(count * limbs, TransformLimbs{t, c, coefficients.get(), limbs, stride});
+    ntt<true>(count * limbs * limbs, SpreadDigits{t, coefficients.get(), digits.get(), limbs});
     return digits;
   }
 
-  Memory switch_key(const Memory& digits, std::size_t limbs, const SwitchKey& key) const {
-    const Memory sum = arrays(2 * (limbs + 1));
-    run(2 * (limbs + 1), DigitsTimesKey{t, digits.get(), key.data.get(), sum.get(),
-                                        static_cast<u32>(limbs)});
-    return divide_by_last(sum.get(), 2, limbs + 1, ctx.max_limbs());
-  }
-
-  // Writes the rotation of a two-part ciphertext to `out`. `digits` are those of
-  // its second part.
-  void rotate(const u64* ct, const Memory& digits, std::size_t limbs, int steps,
-              const GaloisKeys& keys, u64* out) const {
-    const u64 g = rotation_element(ctx, steps);
-    const auto key = keys.find(g);
+  const u64* find_key(const GaloisKeys& keys, int steps) const {
+    const auto key = keys.find(rotation_element(ctx, steps));
     if (key == keys.end())
       throw std::invalid_argument("gpu: no key for a rotation by " + std::to_string(steps));
-    const Memory switched = switch_key(digits, limbs, key->second);
-    run(2 * limbs, AddAndPermute{t, switched.get(), ct, out, static_cast<u32>(limbs),
-                                 static_cast<u32>(g)});
+    return key->second.data.get();
   }
 
-  // Adds to `ct` its own rotation, or that of another ciphertext.
-  void add_rotation(u64* ct, u64* rotated, std::size_t limbs, int steps,
-                    const GaloisKeys& keys) const {
-    const Memory digits = decompose(rotated + t.offset(limbs), limbs), result = arrays(2 * limbs);
-    rotate(rotated, digits, limbs, steps, keys, result.get());
-    run(2 * limbs, AddInto{t, ct, result.get(), static_cast<u32>(limbs)});
+  // Rotates `ct` by each of the steps or, if `separate`, the k-th of several
+  // ciphertexts by steps[k]. Adds `other` to the result unless it is null.
+  Memory rotate(const u64* ct, bool separate, u32 limbs, const std::vector<int>& steps,
+                const GaloisKeys& keys, const u64* other = nullptr) const {
+    const std::size_t size = t.offset(2 * limbs), digits_size = limbs * (limbs + 1);
+    const Memory out = arrays(steps.size() * 2 * limbs);
+    Memory digits;
+    for (std::size_t begin = 0; begin < steps.size(); begin += kMaxBatch) {
+      const std::size_t count = std::min<std::size_t>(kMaxBatch, steps.size() - begin);
+      const u64* from = separate ? ct + begin * size : ct;
+      const u64* c1 = from + t.offset(limbs);
+      if (separate || !digits) digits = decompose(c1, separate ? count : 1, 2 * limbs, limbs);
+
+      const u32 stride = separate ? 2 * limbs : 0;
+      DigitsTimesKey product{t, c1, digits.get(), limbs, stride,
+                             separate ? static_cast<u32>(digits_size) : 0, {}};
+      FinishRotation finish{t, out.get() + begin * size, from, other, limbs, stride, {}};
+      for (std::size_t k = 0; k < count; ++k) {
+        product.keys[k] = find_key(keys, steps[begin + k]);
+        finish.inverse_g[k] = static_cast<u32>(rotation_element(ctx, -steps[begin + k]));
+      }
+      divide(2 * count, limbs, ctx.max_limbs(), product, finish);
+    }
+    return out;
   }
 
   void check_ciphertext(const Ciphertext& ct, std::size_t parts) const {
@@ -181,14 +140,15 @@ struct Engine::Impl {
     return static_cast<double>(ctx.modulus(limbs - 1).value());
   }
 
-  Ciphertext transformed(const Ciphertext& ct, bool forward) const {
-    if (ct.ntt_form == forward) throw std::invalid_argument("gpu: already in this form");
+  template <bool kForward>
+  Ciphertext transformed(const Ciphertext& ct) const {
+    if (ct.ntt_form == kForward) throw std::invalid_argument("gpu: already in this form");
     Ciphertext out = ct;
     out.data = arrays(ct.parts * ct.limbs);
-    out.ntt_form = forward;
-    const Batch batch = polynomials(out.data.get(), ct.parts, ct.limbs);
-    run(batch.count(), CopyArrays{t, polynomials(ct.data.get(), ct.parts, ct.limbs), batch});
-    ntt(forward, batch);
+    out.ntt_form = kForward;
+    const u32 limbs = static_cast<u32>(ct.limbs);
+    ntt<kForward>(ct.parts * limbs,
+                  TransformLimbs{t, ct.data.get(), out.data.get(), limbs, limbs});
     return out;
   }
 };
@@ -198,6 +158,7 @@ Engine::~Engine() = default;
 
 std::string Engine::device() const { return impl_->device; }
 void Engine::wait() const { wait_for_device(); }
+std::vector<KernelTime> Engine::profile() const { return read_profile(); }
 
 Ciphertext Engine::upload(const ckks::Ciphertext& ct) const {
   const std::size_t n = impl_->ctx.n(), limbs = ct.limbs();
@@ -260,28 +221,32 @@ LinearLayer Engine::upload(const ckks::LinearLayer& layer) const {
   return out;
 }
 
-Ciphertext Engine::to_ntt(const Ciphertext& ct) const { return impl_->transformed(ct, true); }
-Ciphertext Engine::from_ntt(const Ciphertext& ct) const { return impl_->transformed(ct, false); }
+Ciphertext Engine::to_ntt(const Ciphertext& ct) const { return impl_->transformed<true>(ct); }
+Ciphertext Engine::from_ntt(const Ciphertext& ct) const { return impl_->transformed<false>(ct); }
 
 Ciphertext Engine::rescale(const Ciphertext& ct) const {
   impl_->check_ciphertext(ct, ct.parts);
   if (ct.limbs < 2) throw std::invalid_argument("gpu: only one limb left");
-  return {impl_->divide_by_last(ct.data.get(), ct.parts, ct.limbs, ct.limbs - 1), ct.parts,
-          ct.limbs - 1, true, ct.scale / impl_->last_prime(ct.limbs)};
+  return {impl_->rescale({ct.data.get(), nullptr, 0}, 1, ct.parts, static_cast<u32>(ct.limbs)),
+          ct.parts, ct.limbs - 1, true, ct.scale / impl_->last_prime(ct.limbs)};
 }
 
 std::vector<Ciphertext> Engine::rotate_many(const Ciphertext& ct, const std::vector<int>& steps,
                                             const GaloisKeys& keys) const {
   impl_->check_ciphertext(ct, 2);
-  Memory digits;
+  std::vector<int> needed;  // without the rotations that do nothing
+  for (int k : steps)
+    if (rotation_element(impl_->ctx, k) != 1) needed.push_back(k);
+  const Memory rotated =
+      impl_->rotate(ct.data.get(), false, static_cast<u32>(ct.limbs), needed, keys);
+
   std::vector<Ciphertext> out;
+  u64* next = rotated.get();
   for (int k : steps) {
     out.push_back(ct);
     if (rotation_element(impl_->ctx, k) == 1) continue;
-    if (!digits)
-      digits = impl_->decompose(ct.data.get() + impl_->t.offset(ct.limbs), ct.limbs);
-    out.back().data = impl_->arrays(2 * ct.limbs);
-    impl_->rotate(ct.data.get(), digits, ct.limbs, k, keys, out.back().data.get());
+    out.back().data = Memory(rotated, next);  // keeps all of them alive
+    next += impl_->t.offset(2 * ct.limbs);
   }
   return out;
 }
@@ -293,16 +258,19 @@ Ciphertext Engine::rotate(const Ciphertext& ct, int steps, const GaloisKeys& key
 Ciphertext Engine::square(const Ciphertext& ct, const SwitchKey& relin_key) const {
   const Impl& gpu = *impl_;
   gpu.check_ciphertext(ct, 2);
-  const std::size_t limbs = ct.limbs;
+  const u32 limbs = static_cast<u32>(ct.limbs);
   if (limbs < 2) throw std::invalid_argument("gpu: only one limb left");
   const double scale = ct.scale * ct.scale;
   gpu.check_scale(scale, limbs);
 
-  const Memory product = gpu.arrays(3 * limbs);
-  gpu.run(limbs, Square{gpu.t, ct.data.get(), product.get(), static_cast<u32>(limbs)});
-  const Memory digits = gpu.decompose(product.get() + gpu.t.offset(2 * limbs), limbs);
-  const Memory sum = gpu.switch_key(digits, limbs, relin_key);
-  gpu.run(2 * limbs, AddInto{gpu.t, sum.get(), product.get(), static_cast<u32>(limbs)});
+  const Memory product = gpu.arrays(3 * limbs), sum = gpu.arrays(2 * limbs);
+  gpu.run(limbs, Square{gpu.t, ct.data.get(), product.get(), limbs});
+  const u64* c2 = product.get() + gpu.t.offset(2 * limbs);
+  const Memory digits = gpu.decompose(c2, 1, limbs, limbs);
+  // Relinearizing is like rotating by 0, except for the key.
+  gpu.divide(2, limbs, gpu.ctx.max_limbs(),
+             DigitsTimesKey{gpu.t, c2, digits.get(), limbs, 0, 0, {relin_key.data.get()}},
+             FinishRotation{gpu.t, sum.get(), nullptr, product.get(), limbs, 0, {1}});
   return rescale({sum, 2, limbs, true, scale});
 }
 
@@ -313,34 +281,30 @@ Ciphertext Engine::apply_linear(LinearLayer& layer, const Ciphertext& ct,
   if (ct.limbs != layer.limbs)
     throw std::invalid_argument("gpu: the layer was encoded for another level");
   const MatrixPlan& plan = layer.plan;
-  const std::size_t limbs = ct.limbs, size = gpu.t.offset(2 * limbs);
+  const u32 limbs = static_cast<u32>(ct.limbs), baby_steps = static_cast<u32>(plan.baby_steps),
+            giant_steps = static_cast<u32>(plan.giant_steps);
+  const std::size_t size = gpu.t.offset(2 * limbs);
   const double scale = ct.scale * layer.weight_scale;
   gpu.check_scale(scale, limbs);
 
-  // The rotations by each baby step, one after the other.
-  const Memory rotated = gpu.arrays(plan.baby_steps * 2 * limbs);
-  gpu.run(2 * limbs, CopyArrays{gpu.t, Impl::polynomials(ct.data.get(), 2, limbs),
-                                Impl::polynomials(rotated.get(), 2, limbs)});
-  if (plan.baby_steps > 1) {
-    const Memory digits = gpu.decompose(ct.data.get() + gpu.t.offset(limbs), limbs);
-    for (std::size_t b = 1; b < plan.baby_steps; ++b)
-      gpu.rotate(ct.data.get(), digits, limbs, static_cast<int>(b), keys,
-                 rotated.get() + b * size);
-  }
+  std::vector<int> baby, giant;
+  for (u32 b = 1; b < baby_steps; ++b) baby.push_back(static_cast<int>(b));
+  for (u32 g = 1; g < giant_steps; ++g) giant.push_back(static_cast<int>(g * baby_steps));
 
-  const Memory groups = gpu.arrays(plan.giant_steps * 2 * limbs);
-  gpu.run(plan.giant_steps * 2 * limbs,
-          DiagonalSums{gpu.t, rotated.get(), layer.diagonals.get(), groups.get(),
-                       static_cast<u32>(limbs), static_cast<u32>(plan.baby_steps)});
-  // Group 0 needs no rotation, so the others are added to it.
-  for (std::size_t g = 1; g < plan.giant_steps; ++g)
-    gpu.add_rotation(groups.get(), groups.get() + g * size, limbs,
-                     static_cast<int>(g * plan.baby_steps), keys);
+  const Memory rotated = gpu.rotate(ct.data.get(), false, limbs, baby, keys);
+  const Memory groups = gpu.arrays(giant_steps * 2 * limbs);
+  const DiagonalSums sums{gpu.t,        {ct.data.get(), rotated.get(), size}, layer.diagonals.get(),
+                          groups.get(), limbs,
+                          baby_steps,   giant_steps};
+  gpu.run(sums.arrays(), sums);
+  // Group 0 needs no rotation.
+  const Memory shifted = gpu.rotate(groups.get() + size, true, limbs, giant, keys);
 
-  Ciphertext y{gpu.divide_by_last(groups.get(), 2, limbs, limbs - 1), 2, limbs - 1, true,
-               scale / gpu.last_prime(limbs)};
+  Ciphertext y{gpu.rescale({groups.get(), shifted.get(), size}, giant_steps, 2, limbs), 2,
+               limbs - 1, true, scale / gpu.last_prime(limbs)};
   for (std::size_t s = plan.output_period; s < plan.input_period; s *= 2)
-    gpu.add_rotation(y.data.get(), y.data.get(), y.limbs, static_cast<int>(s), keys);
+    y.data = gpu.rotate(y.data.get(), false, limbs - 1, {static_cast<int>(s)}, keys,
+                        /*other=*/y.data.get());
 
   if (!layer.bias.empty()) {
     if (!layer.encoded_bias || layer.encoded_bias_scale != y.scale) {
@@ -354,8 +318,7 @@ Ciphertext Engine::apply_linear(LinearLayer& layer, const Ciphertext& ct,
       copy_to_device(layer.encoded_bias.get(), encoded.poly.limb(0), y.limbs * gpu.ctx.n());
       layer.encoded_bias_scale = y.scale;
     }
-    gpu.run(y.limbs, AddInto{gpu.t, y.data.get(), layer.encoded_bias.get(),
-                             static_cast<u32>(y.limbs)});
+    gpu.run(y.limbs, AddInto{gpu.t, y.data.get(), layer.encoded_bias.get()});
   }
   return y;
 }

@@ -50,6 +50,12 @@ std::vector<int> rotation_steps(const MatrixPlan& plan);
 std::vector<std::complex<double>> pack_input(const Context& ctx, const MatrixPlan& plan,
                                              const std::vector<double>& x);
 
+// Diagonal number giant + baby of the padded matrix, as the plan needs it: the
+// slots to multiply with x rotated by `baby`, before a rotation by `giant`.
+std::vector<std::complex<double>> matrix_diagonal(const Context& ctx, const MatrixPlan& plan,
+                                                  const Matrix& weights, std::size_t giant,
+                                                  std::size_t baby);
+
 // The map x -> weights*x + bias, encoded for ciphertexts with `limbs` limbs.
 struct LinearLayer {
   MatrixPlan plan;
